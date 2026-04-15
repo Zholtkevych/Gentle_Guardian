@@ -1,0 +1,51 @@
+version: 2
+updates:
+  # ── GitHub Actions ──────────────────────────────────────────────────────────
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+    groups:
+      actions:
+        patterns: ['*']
+
+  # ── Backend (npm) ───────────────────────────────────────────────────────────
+  - package-ecosystem: npm
+    directory: /backend
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+    ignore:
+      # Major version bumps need manual review
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
+    groups:
+      dev-deps:
+        dependency-type: development
+        patterns: ['*']
+      prisma:
+        patterns: ['prisma', '@prisma/*']
+
+  # ── Mobile (npm) ────────────────────────────────────────────────────────────
+  - package-ecosystem: npm
+    directory: /mobile
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+    ignore:
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
+      # Expo SDK is updated together as a unit — pin it
+      - dependency-name: 'expo'
+        update-types: ['version-update:semver-minor', 'version-update:semver-major']
+      - dependency-name: 'expo-*'
+        update-types: ['version-update:semver-minor', 'version-update:semver-major']
+    groups:
+      expo:
+        patterns: ['expo', 'expo-*', 'react-native']
+      react-query:
+        patterns: ['@tanstack/*']

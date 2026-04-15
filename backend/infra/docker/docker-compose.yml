@@ -1,0 +1,231 @@
+version: '3.9'
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Gentle Guardian — Full local development stack
+# Start everything: docker compose -f infra/docker/docker-compose.yml up
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── Infrastructure ──────────────────────────────────────────────────────────
+
+  redis:
+    image: redis:7-alpine
+    container_name: gg-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  postgres-auth:
+    image: postgres:16-alpine
+    container_name: gg-postgres-auth
+    environment:
+      POSTGRES_DB: db_auth
+      POSTGRES_USER: auth_user
+      POSTGRES_PASSWORD: auth_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_auth:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auth_user -d db_auth"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  postgres-subscription:
+    image: postgres:16-alpine
+    container_name: gg-postgres-subscription
+    environment:
+      POSTGRES_DB: db_subscription
+      POSTGRES_USER: sub_user
+      POSTGRES_PASSWORD: sub_pass
+    ports:
+      - "5433:5432"
+    volumes:
+      - pg_subscription:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sub_user -d db_subscription"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  postgres-analytics:
+    image: postgres:16-alpine
+    container_name: gg-postgres-analytics
+    environment:
+      POSTGRES_DB: db_analytics
+      POSTGRES_USER: analytics_user
+      POSTGRES_PASSWORD: analytics_pass
+    ports:
+      - "5434:5432"
+    volumes:
+      - pg_analytics:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U analytics_user -d db_analytics"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ── Services ────────────────────────────────────────────────────────────────
+
+  auth-service:
+    build:
+      context: ../..
+      dockerfile: services/auth-service/Dockerfile
+    container_name: gg-auth-service
+    ports:
+      - "3001:3001"
+    environment:
+      NODE_ENV: development
+      PORT: 3001
+      DATABASE_URL: postgresql://auth_user:auth_pass@postgres-auth:5432/db_auth
+      REDIS_URL: redis://redis:6379
+      JWT_PRIVATE_KEY_PATH: /run/secrets/jwt_private_key
+      JWT_PUBLIC_KEY_PATH: /run/secrets/jwt_public_key
+      JWT_ACCESS_EXPIRES_IN: 15m
+      JWT_REFRESH_EXPIRES_IN_SECONDS: 2592000
+      BCRYPT_ROUNDS: 12
+    secrets:
+      - jwt_private_key
+      - jwt_public_key
+    depends_on:
+      postgres-auth:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  api-gateway:
+    build:
+      context: ../..
+      dockerfile: services/api-gateway/Dockerfile
+    container_name: gg-api-gateway
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      REDIS_URL: redis://redis:6379
+      JWT_PUBLIC_KEY_PATH: /run/secrets/jwt_public_key
+      AUTH_SERVICE_URL: http://auth-service:3001
+      SUBSCRIPTION_SERVICE_URL: http://subscription-service:3002
+      ANALYTICS_SERVICE_URL: http://analytics-service:3003
+      REPORT_SERVICE_URL: http://report-service:3004
+    secrets:
+      - jwt_public_key
+    depends_on:
+      auth-service:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  subscription-service:
+    build:
+      context: ../..
+      dockerfile: services/subscription-service/Dockerfile
+    container_name: gg-subscription-service
+    ports:
+      - "3002:3002"
+    environment:
+      NODE_ENV: development
+      PORT: 3002
+      DATABASE_URL: postgresql://sub_user:sub_pass@postgres-subscription:5432/db_subscription
+      REDIS_URL: redis://redis:6379
+      APPLE_BUNDLE_ID: com.gentleguardian.app
+      APPLE_ISSUER_ID: ${APPLE_ISSUER_ID:-placeholder}
+      APPLE_KEY_ID: ${APPLE_KEY_ID:-placeholder}
+      APPLE_PRIVATE_KEY_PATH: /run/secrets/apple_iap_key
+      GOOGLE_PACKAGE_NAME: com.gentleguardian.app
+      GOOGLE_SERVICE_ACCOUNT_KEY_PATH: /run/secrets/google_service_account
+    secrets:
+      - apple_iap_key
+      - google_service_account
+    depends_on:
+      postgres-subscription:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  analytics-service:
+    build:
+      context: ../..
+      dockerfile: services/analytics-service/Dockerfile
+    container_name: gg-analytics-service
+    ports:
+      - "3003:3003"
+    environment:
+      NODE_ENV: development
+      PORT: 3003
+      DATABASE_URL: postgresql://analytics_user:analytics_pass@postgres-analytics:5432/db_analytics
+      REDIS_URL: redis://redis:6379
+      FREE_TIER_MAX_PROFILES: 1
+      PREMIUM_TIER_MAX_PROFILES: 5
+    depends_on:
+      postgres-analytics:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  report-service:
+    build:
+      context: ../..
+      dockerfile: services/report-service/Dockerfile
+    container_name: gg-report-service
+    ports:
+      - "3004:3004"
+    environment:
+      NODE_ENV: development
+      PORT: 3004
+      DATABASE_URL: postgresql://analytics_user:analytics_pass@postgres-analytics:5432/db_analytics
+      REDIS_URL: redis://redis:6379
+      REPORT_CACHE_TTL_HOURS: 24
+    depends_on:
+      postgres-analytics:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  notification-service:
+    build:
+      context: ../..
+      dockerfile: services/notification-service/Dockerfile
+    container_name: gg-notification-service
+    # No port mapping — this service has no public HTTP routes
+    environment:
+      NODE_ENV: development
+      PORT: 3005
+      REDIS_URL: redis://redis:6379
+      EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-placeholder}
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+# ─────────────────────────────────────────────────────────────────────────────
+secrets:
+  jwt_private_key:
+    file: ./secrets/jwt_private_key.pem
+  jwt_public_key:
+    file: ./secrets/jwt_public_key.pem
+  apple_iap_key:
+    file: ./secrets/apple_iap_key.pem
+  google_service_account:
+    file: ./secrets/google_service_account.json
+
+volumes:
+  redis_data:
+  pg_auth:
+  pg_subscription:
+  pg_analytics:

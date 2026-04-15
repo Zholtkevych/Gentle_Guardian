@@ -1,0 +1,32 @@
+{
+  "name": "@gentle-guardian/fastify-common",
+  "version": "0.0.1",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "type-check": "tsc --noEmit",
+    "lint": "eslint src"
+  },
+  "dependencies": {
+    "@gentle-guardian/types": "*",
+    "@fastify/swagger": "^8.15.0",
+    "fastify": "^4.28.1",
+    "fastify-plugin": "^4.5.1",
+    "pino": "^9.4.0",
+    "zod": "^3.23.8"
+  },
+  "peerDependencies": {
+    "fastify": "^4.x"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  }
+}

@@ -1,0 +1,63 @@
+# Hot-reload development overrides — local use only, never commit secrets
+version: '3.9'
+
+services:
+  auth-service:
+    build:
+      context: ../..
+      dockerfile: services/auth-service/Dockerfile
+      target: base
+    command: npx tsx watch src/server.ts
+    volumes:
+      - ../../services/auth-service/src:/app/services/auth-service/src
+      - ../../packages:/app/packages
+
+  api-gateway:
+    build:
+      context: ../..
+      dockerfile: services/api-gateway/Dockerfile
+      target: base
+    command: npx tsx watch src/server.ts
+    volumes:
+      - ../../services/api-gateway/src:/app/services/api-gateway/src
+      - ../../packages:/app/packages
+
+  subscription-service:
+    build:
+      context: ../..
+      dockerfile: services/subscription-service/Dockerfile
+      target: base
+    command: npx tsx watch src/server.ts
+    volumes:
+      - ../../services/subscription-service/src:/app/services/subscription-service/src
+      - ../../packages:/app/packages
+
+  analytics-service:
+    build:
+      context: ../..
+      dockerfile: services/analytics-service/Dockerfile
+      target: base
+    command: npx tsx watch src/server.ts
+    volumes:
+      - ../../services/analytics-service/src:/app/services/analytics-service/src
+      - ../../packages:/app/packages
+
+  report-service:
+    build:
+      context: ../..
+      dockerfile: services/report-service/Dockerfile
+      target: base
+    command: npx tsx watch src/server.ts
+    volumes:
+      - ../../services/report-service/src:/app/services/report-service/src
+      - ../../packages:/app/packages
+
+  notification-service:
+    build:
+      context: ../..
+      dockerfile: services/notification-service/Dockerfile
+      target: base
+    command: npx tsx watch src/server.ts
+    volumes:
+      - ../../services/notification-service/src:/app/services/notification-service/src
+      - ../../packages:/app/packages

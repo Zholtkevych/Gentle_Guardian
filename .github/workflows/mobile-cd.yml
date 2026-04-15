@@ -1,0 +1,136 @@
+name: Mobile CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/mobile-cd.yml'
+
+  # Manual trigger — use for hotfix OTA updates
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'EAS Update channel'
+        required: true
+        default: 'production'
+        type: choice
+        options: [production, preview]
+      build_platform:
+        description: 'Platform to build (for full native rebuild)'
+        required: false
+        default: 'none'
+        type: choice
+        options: [none, ios, android, all]
+
+concurrency:
+  group: mobile-cd
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  # ── 1. OTA update (JavaScript bundle only — ships in minutes) ──────────────
+  ota-update:
+    name: EAS Update (OTA)
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install EAS CLI
+        run: npm install -g eas-cli@latest
+
+      - name: Publish OTA update
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EXPO_PUBLIC_API_BASE_URL: ${{ secrets.API_BASE_URL }}
+        run: |
+          CHANNEL="${{ github.event.inputs.channel || 'production' }}"
+          eas update \
+            --channel "$CHANNEL" \
+            --message "Deploy ${{ github.sha }} — ${{ github.event.head_commit.message }}" \
+            --non-interactive
+
+  # ── 2. Native build — only when native files changed or manually triggered ──
+  native-build:
+    name: EAS Build – ${{ matrix.platform }}
+    runs-on: ubuntu-latest
+    environment: production
+    needs: ota-update
+
+    # Run native build when:
+    #  a) manually requested with a specific platform
+    #  b) native-relevant files changed (app.json, package.json, ios/, android/)
+    if: |
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.build_platform != 'none')
+      || contains(github.event.head_commit.modified, 'mobile/app.json')
+      || contains(github.event.head_commit.modified, 'mobile/package.json')
+
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - ios
+          - android
+
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install EAS CLI
+        run: npm install -g eas-cli@latest
+
+      - name: Build ${{ matrix.platform }} (production)
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EXPO_PUBLIC_API_BASE_URL: ${{ secrets.API_BASE_URL }}
+        run: |
+          PLATFORM="${{ github.event.inputs.build_platform }}"
+          # If manual trigger specifies one platform, skip the other matrix job
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "$PLATFORM" != "all" ] && [ "$PLATFORM" != "${{ matrix.platform }}" ]; then
+              echo "Skipping ${{ matrix.platform }} — manual trigger requested $PLATFORM only"
+              exit 0
+            fi
+          fi
+
+          eas build \
+            --platform ${{ matrix.platform }} \
+            --profile production \
+            --non-interactive \
+            --no-wait   # build runs on Expo's infra; we don't block the runner
+
+  # ── 3. Submit to stores — manual only (after QA on the build) ─────────────
+  # Trigger via: gh workflow run mobile-cd.yml -f build_platform=none
+  # Then after build is approved: eas submit --platform all --latest
+  #
+  # We intentionally do NOT auto-submit to avoid shipping to stores
+  # before manual QA sign-off. The submit step is documented here for
+  # reference; run it locally with: npm run submit:ios / submit:android

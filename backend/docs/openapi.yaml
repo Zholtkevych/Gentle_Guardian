@@ -1,0 +1,1542 @@
+openapi: 3.1.0
+
+info:
+  title: Gentle Guardian API
+  version: 1.0.0
+  description: |
+    Backend API for Gentle Guardian — AI-powered screen distance & mindful eating protection for kids.
+
+    All requests go through the **API Gateway** at port 3000. The gateway handles JWT verification
+    and rate limiting before proxying to the appropriate microservice.
+
+    ## Authentication
+    Most endpoints require a valid JWT access token in the `Authorization` header:
+    ```
+    Authorization: Bearer <access_token>
+    ```
+    Access tokens expire in **15 minutes**. Use `POST /auth/refresh` to rotate tokens.
+
+    ## Rate limits
+    | Endpoint group             | Limit           |
+    |----------------------------|-----------------|
+    | Public (unauthenticated)   | 100 req / min   |
+    | `/auth/*` endpoints        | 20 req / min    |
+    | Authenticated API          | 300 req / min   |
+    | `/analytics/session`       | 60 req / min    |
+    | `/webhooks/*`              | Unlimited (IP whitelist) |
+
+    ## Response envelope
+    All responses follow this envelope:
+    ```json
+    { "data": <payload>, "error": null }
+    { "data": null, "error": { "code": "...", "message": "..." } }
+    ```
+
+  contact:
+    name: Gentle Guardian Engineering
+  license:
+    name: Proprietary
+
+servers:
+  - url: https://api.gentleguardian.app/v1
+    description: Production
+  - url: http://localhost:3000
+    description: Local development (API Gateway)
+
+tags:
+  - name: Auth
+    description: Registration, login, token management
+  - name: User
+    description: User profile management
+  - name: Profiles
+    description: Child profile CRUD
+  - name: Subscriptions
+    description: In-app purchase validation and subscription management
+  - name: Analytics
+    description: Session data upload from device
+  - name: Reports
+    description: Parental reports — weekly, monthly, all-time summary
+  - name: Webhooks
+    description: Apple & Google store server notifications (IP-whitelisted)
+  - name: Health
+    description: Service health and readiness checks
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Reusable components
+# ─────────────────────────────────────────────────────────────────────────────
+components:
+
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: RS256 JWT issued by auth-service. Expires in 15 minutes.
+
+  schemas:
+
+    # ── Envelope ──────────────────────────────────────────────────────────────
+    ApiError:
+      type: object
+      required: [data, error]
+      properties:
+        data:
+          nullable: true
+          example: null
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - VALIDATION_ERROR
+                - INVALID_TOKEN
+                - TOKEN_EXPIRED
+                - TIER_REQUIRED
+                - PROFILE_LIMIT
+                - NOT_FOUND
+                - ALREADY_EXISTS
+                - RECEIPT_INVALID
+                - RATE_LIMITED
+                - INTERNAL_ERROR
+            message:
+              type: string
+            errors:
+              type: array
+              description: Field-level validation errors (VALIDATION_ERROR only)
+              items:
+                type: object
+                properties:
+                  field:
+                    type: string
+                  message:
+                    type: string
+            correlation_id:
+              type: string
+              format: uuid
+
+    # ── Auth ──────────────────────────────────────────────────────────────────
+    RegisterRequest:
+      type: object
+      required: [email, password, platform, timezone]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 320
+          example: parent@example.com
+        password:
+          type: string
+          minLength: 8
+          maxLength: 72
+          example: securepassword123
+        platform:
+          type: string
+          enum: [ios, android]
+          example: ios
+        timezone:
+          type: string
+          maxLength: 50
+          example: America/Toronto
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: parent@example.com
+        password:
+          type: string
+          example: securepassword123
+
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+          example: 550e8400-e29b-41d4-a716-446655440000
+
+    AuthTokens:
+      type: object
+      required: [user_id, email, tier, access_token, refresh_token]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        tier:
+          type: string
+          enum: [free, premium]
+        access_token:
+          type: string
+          description: RS256 JWT, expires in 15 minutes
+        refresh_token:
+          type: string
+          description: Opaque UUID, single-use, expires in 30 days
+
+    RefreshedTokens:
+      type: object
+      required: [access_token, refresh_token]
+      properties:
+        access_token:
+          type: string
+        refresh_token:
+          type: string
+          description: New refresh token — old token is revoked immediately
+
+    # ── User ──────────────────────────────────────────────────────────────────
+    UserProfile:
+      type: object
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        tier:
+          type: string
+          enum: [free, premium]
+        child_profiles_count:
+          type: integer
+          example: 2
+        preferences:
+          nullable: true
+          type: object
+          properties:
+            timezone:
+              type: string
+              example: America/Toronto
+            weekly_report_push:
+              type: boolean
+            subscription_alert_push:
+              type: boolean
+
+    UpdateUserRequest:
+      type: object
+      properties:
+        timezone:
+          type: string
+          maxLength: 50
+          example: America/New_York
+        notification_preferences:
+          type: object
+          properties:
+            weekly_report:
+              type: boolean
+            subscription_alerts:
+              type: boolean
+
+    RegisterPushTokenRequest:
+      type: object
+      required: [token, platform]
+      properties:
+        token:
+          type: string
+          maxLength: 500
+          example: ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]
+        platform:
+          type: string
+          enum: [ios, android]
+
+    # ── Child profiles ────────────────────────────────────────────────────────
+    ChildProfile:
+      type: object
+      required: [id, name, age_group, distance_threshold_cm, eating_detection, sensitivity, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          maxLength: 50
+          example: Sofia
+        age_group:
+          type: string
+          enum: [toddler, child, preteen]
+        distance_threshold_cm:
+          type: integer
+          minimum: 60
+          maximum: 150
+          default: 100
+          example: 100
+        eating_detection:
+          type: boolean
+          description: Premium only. Requires active premium subscription.
+          default: false
+        sensitivity:
+          type: string
+          enum: [low, medium, high]
+          default: medium
+        created_at:
+          type: string
+          format: date-time
+
+    CreateProfileRequest:
+      type: object
+      required: [name, age_group]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 50
+          example: Sofia
+        age_group:
+          type: string
+          enum: [toddler, child, preteen]
+        distance_threshold_cm:
+          type: integer
+          minimum: 60
+          maximum: 150
+          default: 100
+        eating_detection:
+          type: boolean
+          default: false
+          description: Requires Premium tier. 403 if set to true on free tier.
+        sensitivity:
+          type: string
+          enum: [low, medium, high]
+          default: medium
+
+    UpdateProfileRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 50
+        age_group:
+          type: string
+          enum: [toddler, child, preteen]
+        distance_threshold_cm:
+          type: integer
+          minimum: 60
+          maximum: 150
+        eating_detection:
+          type: boolean
+          description: Requires Premium tier.
+        sensitivity:
+          type: string
+          enum: [low, medium, high]
+
+    # ── Subscriptions ─────────────────────────────────────────────────────────
+    SubscriptionStatus:
+      type: object
+      nullable: true
+      properties:
+        tier:
+          type: string
+          enum: [free, premium]
+        status:
+          type: string
+          enum: [active, expired, cancelled, grace_period]
+        product_id:
+          type: string
+          example: com.gentleguardian.premium.monthly
+        store:
+          type: string
+          enum: [apple, google]
+        expires_at:
+          type: string
+          format: date-time
+
+    ValidateAppleReceiptRequest:
+      type: object
+      required: [transaction_id, product_id, jws_representation]
+      properties:
+        transaction_id:
+          type: string
+          example: "2000000123456789"
+        product_id:
+          type: string
+          example: com.gentleguardian.premium.monthly
+        jws_representation:
+          type: string
+          description: Signed JWS transaction from StoreKit 2
+
+    ValidateGoogleReceiptRequest:
+      type: object
+      required: [product_id, purchase_token]
+      properties:
+        product_id:
+          type: string
+          example: com.gentleguardian.premium.monthly
+        purchase_token:
+          type: string
+          description: Purchase token from Google Play Billing
+
+    # ── Analytics ─────────────────────────────────────────────────────────────
+    SessionSummaryRequest:
+      type: object
+      required: [child_profile_id, session_date, watch_duration_s, distance_violations, eating_violations, total_pause_duration_s]
+      properties:
+        child_profile_id:
+          type: string
+          format: uuid
+        session_date:
+          type: string
+          format: date
+          example: "2026-04-02"
+        watch_duration_s:
+          type: integer
+          minimum: 0
+          example: 1800
+        distance_violations:
+          type: integer
+          minimum: 0
+          example: 3
+        eating_violations:
+          type: integer
+          minimum: 0
+          example: 1
+        total_pause_duration_s:
+          type: integer
+          minimum: 0
+          example: 45
+
+    SessionSummary:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        child_profile_id:
+          type: string
+          format: uuid
+        session_date:
+          type: string
+          format: date
+        watch_duration_s:
+          type: integer
+        distance_violations:
+          type: integer
+        eating_violations:
+          type: integer
+        total_pause_duration_s:
+          type: integer
+
+    # ── Reports ───────────────────────────────────────────────────────────────
+    DailyStat:
+      type: object
+      properties:
+        date:
+          type: string
+          format: date
+        violations:
+          type: integer
+        watch_s:
+          type: integer
+
+    WeeklyReport:
+      type: object
+      properties:
+        profile_name:
+          type: string
+          example: Sofia
+        week:
+          type: string
+          example: "2026-W14"
+        total_watch_time_s:
+          type: integer
+          example: 9600
+        total_distance_violations:
+          type: integer
+          example: 12
+        total_eating_violations:
+          type: integer
+          example: 4
+        compliance_score:
+          type: integer
+          minimum: 0
+          maximum: 100
+          example: 87
+          description: 0–100. Higher is better. Calculated from violation rate per session.
+        daily_breakdown:
+          type: array
+          items:
+            $ref: '#/components/schemas/DailyStat'
+        trend:
+          type: string
+          enum: [improving, stable, worsening]
+
+    MonthlyReport:
+      type: object
+      properties:
+        profile_name:
+          type: string
+        month:
+          type: string
+          example: "2026-04"
+        total_watch_time_s:
+          type: integer
+        total_distance_violations:
+          type: integer
+        total_eating_violations:
+          type: integer
+        compliance_score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        weekly_breakdown:
+          type: array
+          items:
+            type: object
+            properties:
+              week:
+                type: string
+              violations:
+                type: integer
+              watch_s:
+                type: integer
+              compliance_score:
+                type: integer
+        trend:
+          type: string
+          enum: [improving, stable, worsening]
+
+    AllTimeSummary:
+      type: object
+      properties:
+        profile_name:
+          type: string
+        total_sessions:
+          type: integer
+        total_watch_time_s:
+          type: integer
+        total_distance_violations:
+          type: integer
+        total_eating_violations:
+          type: integer
+        avg_compliance_score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        first_session_date:
+          type: string
+          format: date
+        last_session_date:
+          type: string
+          format: date
+
+    # ── Health ────────────────────────────────────────────────────────────────
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ok, ready, not_ready]
+        service:
+          type: string
+
+  # ── Reusable responses ──────────────────────────────────────────────────────
+  responses:
+    Unauthorized:
+      description: Missing or invalid JWT token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            data: null
+            error:
+              code: INVALID_TOKEN
+              message: Missing authorization header
+
+    TokenExpired:
+      description: Access token has expired — use /auth/refresh
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            data: null
+            error:
+              code: TOKEN_EXPIRED
+              message: Token expired
+
+    Forbidden:
+      description: Action requires a higher tier or different permissions
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+
+    NotFound:
+      description: Resource not found or belongs to another user
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            data: null
+            error:
+              code: NOT_FOUND
+              message: Profile not found
+
+    ValidationError:
+      description: Request body failed schema validation
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            data: null
+            error:
+              code: VALIDATION_ERROR
+              message: Request validation failed
+              errors:
+                - field: email
+                  message: Invalid email
+
+    RateLimited:
+      description: Too many requests
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example:
+            data: null
+            error:
+              code: RATE_LIMITED
+              message: Too many requests. Retry after 60s.
+
+    InternalError:
+      description: Unexpected server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Paths
+# ─────────────────────────────────────────────────────────────────────────────
+paths:
+
+  # ── Health ──────────────────────────────────────────────────────────────────
+  /health:
+    get:
+      tags: [Health]
+      summary: Liveness check
+      description: Returns 200 if the service process is running. No auth required.
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: ok
+                service: api-gateway
+
+  /ready:
+    get:
+      tags: [Health]
+      summary: Readiness check
+      description: Returns 200 if the service and its dependencies (DB, Redis) are ready. No auth required.
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: ready
+                service: api-gateway
+        '503':
+          description: Service is not ready (dependency unavailable)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  # ── Auth ────────────────────────────────────────────────────────────────────
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a new parent account
+      description: |
+        Creates a new parent account and returns a JWT access token + refresh token pair.
+        No child data is created at this stage — children are added as profiles after registration.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+            example:
+              email: parent@example.com
+              password: securepassword123
+              platform: ios
+              timezone: America/Toronto
+      responses:
+        '201':
+          description: Account created successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AuthTokens'
+                  error:
+                    nullable: true
+                    example: null
+              example:
+                data:
+                  user_id: 550e8400-e29b-41d4-a716-446655440000
+                  email: parent@example.com
+                  tier: free
+                  access_token: eyJhbGciOiJSUzI1NiJ9...
+                  refresh_token: 7f3d2a1b-...
+                error: null
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '409':
+          description: Email already registered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                data: null
+                error:
+                  code: ALREADY_EXISTS
+                  message: Email already registered
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Login with email and password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              email: parent@example.com
+              password: securepassword123
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AuthTokens'
+                  error:
+                    nullable: true
+                    example: null
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          description: Invalid email or password
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                data: null
+                error:
+                  code: INVALID_TOKEN
+                  message: Invalid email or password
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Refresh access token
+      description: |
+        Exchanges a refresh token for a new access token + refresh token pair.
+        The old refresh token is **immediately revoked** (single-use rotation).
+        Include the expired (or valid) access token in the Authorization header so the service
+        can identify which user the refresh token belongs to.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200':
+          description: Tokens rotated successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/RefreshedTokens'
+                  error:
+                    nullable: true
+                    example: null
+        '401':
+          description: Refresh token invalid, already used, or user not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Logout — revoke refresh token
+      description: Revokes the provided refresh token. The access token remains valid until its 15-minute expiry.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '204':
+          description: Logged out successfully (no body)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/account:
+    delete:
+      tags: [Auth]
+      summary: Delete account (COPPA/GDPR-K right to erasure)
+      description: |
+        Soft-deletes the account. All user and child profile data is purged within 24 hours.
+        All active refresh tokens are revoked immediately.
+        This satisfies COPPA and GDPR-K right to erasure requirements.
+      security:
+        - BearerAuth: []
+      responses:
+        '204':
+          description: Account deletion scheduled (no body)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ── User ────────────────────────────────────────────────────────────────────
+  /user/me:
+    get:
+      tags: [User]
+      summary: Get current user profile
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: User profile retrieved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/UserProfile'
+                  error:
+                    nullable: true
+                    example: null
+              example:
+                data:
+                  user_id: 550e8400-e29b-41d4-a716-446655440000
+                  email: parent@example.com
+                  tier: premium
+                  child_profiles_count: 2
+                  preferences:
+                    timezone: America/Toronto
+                    weekly_report_push: true
+                    subscription_alert_push: true
+                error: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+    put:
+      tags: [User]
+      summary: Update user profile preferences
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateUserRequest'
+            example:
+              timezone: America/New_York
+              notification_preferences:
+                weekly_report: true
+                subscription_alerts: true
+      responses:
+        '204':
+          description: Profile updated (no body)
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /user/push-token:
+    post:
+      tags: [User]
+      summary: Register or update Expo push notification token
+      description: Upserts the push token for this user + platform combination. Call after every app launch to keep tokens fresh.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterPushTokenRequest'
+            example:
+              token: ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]
+              platform: ios
+      responses:
+        '204':
+          description: Token registered (no body)
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ── Child profiles ───────────────────────────────────────────────────────────
+  /profiles:
+    get:
+      tags: [Profiles]
+      summary: List all child profiles
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: List of child profiles
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ChildProfile'
+                  error:
+                    nullable: true
+                    example: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+    post:
+      tags: [Profiles]
+      summary: Create a child profile
+      description: |
+        **Free tier:** max 1 profile. Returns 403 `PROFILE_LIMIT` if limit is reached.
+        **Premium tier:** max 5 profiles.
+        Setting `eating_detection: true` on a free-tier account returns 403 `TIER_REQUIRED`.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProfileRequest'
+            example:
+              name: Sofia
+              age_group: child
+              distance_threshold_cm: 100
+              eating_detection: false
+              sensitivity: medium
+      responses:
+        '201':
+          description: Profile created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ChildProfile'
+                  error:
+                    nullable: true
+                    example: null
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Profile limit reached or feature requires Premium
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              examples:
+                profile_limit:
+                  summary: Free tier limit
+                  value:
+                    data: null
+                    error:
+                      code: PROFILE_LIMIT
+                      message: Profile limit reached (max 1 for free tier)
+                tier_required:
+                  summary: Eating detection on free tier
+                  value:
+                    data: null
+                    error:
+                      code: TIER_REQUIRED
+                      message: Eating detection requires Premium tier
+
+  /profiles/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Child profile UUID
+
+    get:
+      tags: [Profiles]
+      summary: Get a single child profile
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Profile found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ChildProfile'
+                  error:
+                    nullable: true
+                    example: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    put:
+      tags: [Profiles]
+      summary: Update a child profile
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProfileRequest'
+            example:
+              distance_threshold_cm: 120
+              sensitivity: high
+      responses:
+        '200':
+          description: Profile updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ChildProfile'
+                  error:
+                    nullable: true
+                    example: null
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    delete:
+      tags: [Profiles]
+      summary: Delete a child profile
+      description: Deletes the profile and all associated session summaries (cascade).
+      security:
+        - BearerAuth: []
+      responses:
+        '204':
+          description: Profile deleted (no body)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ── Subscriptions ────────────────────────────────────────────────────────────
+  /subscription:
+    get:
+      tags: [Subscriptions]
+      summary: Get current subscription status
+      description: Returns null if the user has no active subscription (free tier).
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Subscription status (null if free tier)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/SubscriptionStatus'
+                  error:
+                    nullable: true
+                    example: null
+              examples:
+                premium_active:
+                  summary: Active premium subscription
+                  value:
+                    data:
+                      tier: premium
+                      status: active
+                      product_id: com.gentleguardian.premium.monthly
+                      store: apple
+                      expires_at: "2026-05-02T00:00:00Z"
+                    error: null
+                free_tier:
+                  summary: Free tier (no subscription)
+                  value:
+                    data: null
+                    error: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /subscription/validate/apple:
+    post:
+      tags: [Subscriptions]
+      summary: Validate Apple StoreKit 2 transaction
+      description: |
+        Validates a signed JWS transaction from StoreKit 2 against Apple's servers.
+        Upgrades the user to Premium tier on success.
+        Idempotent — safe to retry on network failure.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ValidateAppleReceiptRequest'
+            example:
+              transaction_id: "2000000123456789"
+              product_id: com.gentleguardian.premium.monthly
+              jws_representation: eyJhbGciOiJFUzI1NiJ9...
+      responses:
+        '200':
+          description: Receipt validated, user upgraded to Premium
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/SubscriptionStatus'
+                  error:
+                    nullable: true
+                    example: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          description: Apple receipt rejected by Apple servers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                data: null
+                error:
+                  code: RECEIPT_INVALID
+                  message: Invalid Apple receipt
+
+  /subscription/validate/google:
+    post:
+      tags: [Subscriptions]
+      summary: Validate Google Play Billing purchase token
+      description: |
+        Validates a purchase token against the Google Play Developer API.
+        Upgrades the user to Premium tier on success.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ValidateGoogleReceiptRequest'
+            example:
+              product_id: com.gentleguardian.premium.monthly
+              purchase_token: abcdefg...
+      responses:
+        '200':
+          description: Purchase validated, user upgraded to Premium
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/SubscriptionStatus'
+                  error:
+                    nullable: true
+                    example: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          description: Google Play receipt rejected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /subscription/restore:
+    post:
+      tags: [Subscriptions]
+      summary: Restore previous purchases
+      description: Re-validates the most recent subscription receipt on file for this user. Used after app reinstall.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Restored subscription status (null if no prior subscription)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/SubscriptionStatus'
+                  error:
+                    nullable: true
+                    example: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ── Analytics ────────────────────────────────────────────────────────────────
+  /analytics/session:
+    post:
+      tags: [Analytics]
+      summary: Upload session summary from device
+      description: |
+        Called by the mobile app at the end of each monitoring session.
+        Uploads anonymised aggregate counts — **no biometric data, no camera frames, no detection signals**.
+        Automatically triggers background pre-generation of the weekly report cache for this profile.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SessionSummaryRequest'
+            example:
+              child_profile_id: 7f3d2a1b-0000-0000-0000-000000000001
+              session_date: "2026-04-02"
+              watch_duration_s: 1800
+              distance_violations: 3
+              eating_violations: 1
+              total_pause_duration_s: 45
+      responses:
+        '201':
+          description: Session summary recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/SessionSummary'
+                  error:
+                    nullable: true
+                    example: null
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Profile not found or belongs to another user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+    get:
+      tags: [Analytics]
+      summary: Get session summaries for a child profile
+      description: Returns the last 90 days of session summaries, ordered by date descending.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: profile_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: UUID of the child profile to query
+      responses:
+        '200':
+          description: Session summaries list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SessionSummary'
+                  error:
+                    nullable: true
+                    example: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ── Reports ──────────────────────────────────────────────────────────────────
+  /reports/weekly:
+    get:
+      tags: [Reports]
+      summary: Get weekly report for a child profile
+      description: |
+        Returns a weekly parental report with daily breakdown and compliance score.
+        Results are cached for **24 hours** after first generation.
+
+        **Free tier:** Last 7 days only. Requests for older weeks return 403.
+        **Premium tier:** Full history available.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: profile_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: UUID of the child profile
+        - name: week
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: '^\d{4}-W\d{2}$'
+          description: ISO 8601 week identifier
+          example: "2026-W14"
+      responses:
+        '200':
+          description: Weekly report (may be served from cache)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/WeeklyReport'
+                  error:
+                    nullable: true
+                    example: null
+                  meta:
+                    type: object
+                    properties:
+                      cached:
+                        type: boolean
+                      generated_at:
+                        type: string
+                        format: date-time
+              example:
+                data:
+                  profile_name: Sofia
+                  week: "2026-W14"
+                  total_watch_time_s: 9600
+                  total_distance_violations: 12
+                  total_eating_violations: 4
+                  compliance_score: 87
+                  daily_breakdown:
+                    - date: "2026-04-01"
+                      violations: 3
+                      watch_s: 1800
+                    - date: "2026-04-02"
+                      violations: 1
+                      watch_s: 900
+                  trend: improving
+                error: null
+                meta:
+                  cached: true
+                  generated_at: "2026-04-07T08:00:00Z"
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /reports/monthly:
+    get:
+      tags: [Reports]
+      summary: Get monthly report for a child profile (Premium only)
+      description: |
+        Returns a monthly report with weekly breakdown.
+        **Requires Premium tier.** Returns 403 `TIER_REQUIRED` for free-tier users.
+        Cached for 24 hours.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: profile_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: month
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: '^\d{4}-\d{2}$'
+          description: Year and month
+          example: "2026-04"
+      responses:
+        '200':
+          description: Monthly report
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/MonthlyReport'
+                  error:
+                    nullable: true
+                    example: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Monthly reports require Premium tier
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                data: null
+                error:
+                  code: TIER_REQUIRED
+                  message: Monthly reports require Premium tier
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /reports/summary:
+    get:
+      tags: [Reports]
+      summary: Get all-time summary for a child profile
+      description: Returns lifetime aggregate stats. Cached for 6 hours.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: profile_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: All-time summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/AllTimeSummary'
+                  error:
+                    nullable: true
+                    example: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ── Webhooks ─────────────────────────────────────────────────────────────────
+  /webhooks/apple:
+    post:
+      tags: [Webhooks]
+      summary: Apple App Store Server Notification
+      description: |
+        Receives App Store Server Notifications v2 for subscription lifecycle events:
+        renewal, cancellation, billing issues, expiry.
+
+        **Security:** Payload is a signed JWS string verified against Apple's certificates.
+        Only Apple's IP ranges are permitted (enforced at load balancer level).
+
+        Subscription status is updated and the subscription cache invalidated on every event.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Raw Apple App Store Server Notification v2 payload (signed JWS)
+      responses:
+        '200':
+          description: Notification processed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    example: true
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /webhooks/google:
+    post:
+      tags: [Webhooks]
+      summary: Google Play Developer Notification
+      description: |
+        Receives real-time developer notifications for Google Play subscription state changes.
+
+        **Security:** Only Google's Pub/Sub IP ranges are permitted (enforced at load balancer level).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Google Play Developer Notification payload
+      responses:
+        '200':
+          description: Notification processed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    example: true
+        '500':
+          $ref: '#/components/responses/InternalError'

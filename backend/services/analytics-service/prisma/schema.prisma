@@ -1,0 +1,50 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model ChildProfile {
+  id                     String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id                String           @db.Uuid
+  name                   String           @db.VarChar(50)
+  age_group              String           @db.VarChar(10)
+  distance_threshold_cm  Int              @default(100)
+  eating_detection       Boolean          @default(false)
+  sensitivity            String           @default("medium") @db.VarChar(10)
+  created_at             DateTime         @default(now()) @db.Timestamptz
+
+  session_summaries SessionSummary[]
+
+  @@index([user_id])
+  @@map("child_profiles")
+}
+
+model SessionSummary {
+  id                    String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  child_profile_id      String       @db.Uuid
+  session_date          DateTime     @db.Date
+  watch_duration_s      Int
+  distance_violations   Int          @default(0)
+  eating_violations     Int          @default(0)
+  total_pause_duration_s Int         @default(0)
+
+  child_profile ChildProfile @relation(fields: [child_profile_id], references: [id], onDelete: Cascade)
+
+  @@index([child_profile_id, session_date(sort: Desc)])
+  @@map("session_summaries")
+}
+
+model UserPreference {
+  id                     String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id                String   @unique @db.Uuid
+  timezone               String   @default("UTC") @db.VarChar(50)
+  weekly_report_push     Boolean  @default(true)
+  subscription_alert_push Boolean @default(true)
+  updated_at             DateTime @updatedAt @db.Timestamptz
+
+  @@map("user_preferences")
+}

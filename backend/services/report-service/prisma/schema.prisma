@@ -1,0 +1,41 @@
+// Read-only access to the analytics DB replica
+// No write operations from this service — report-service reads only
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// Mirror of analytics-service child_profiles — read-only
+model ChildProfile {
+  id                    String           @id @db.Uuid
+  user_id               String           @db.Uuid
+  name                  String           @db.VarChar(50)
+  age_group             String           @db.VarChar(10)
+  distance_threshold_cm Int
+  eating_detection      Boolean
+  sensitivity           String           @db.VarChar(10)
+  created_at            DateTime         @db.Timestamptz
+  session_summaries     SessionSummary[]
+
+  @@map("child_profiles")
+}
+
+// Mirror of analytics-service session_summaries — read-only
+model SessionSummary {
+  id                     String       @id @db.Uuid
+  child_profile_id       String       @db.Uuid
+  session_date           DateTime     @db.Date
+  watch_duration_s       Int
+  distance_violations    Int
+  eating_violations      Int
+  total_pause_duration_s Int
+
+  child_profile ChildProfile @relation(fields: [child_profile_id], references: [id])
+
+  @@index([child_profile_id, session_date(sort: Desc)])
+  @@map("session_summaries")
+}

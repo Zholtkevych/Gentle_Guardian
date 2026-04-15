@@ -1,0 +1,323 @@
+# Production Docker Compose
+# IMAGE_TAG env var must be set before running (set by deploy.sh).
+# Secrets are read from Docker secrets or env files mounted at deploy time.
+#
+# Usage:
+#   IMAGE_TAG=sha-abc1234 docker compose -f docker-compose.prod.yml up -d
+
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: '20m'
+      max-file: '5'
+  networks:
+    - backend
+
+x-image-prefix: &prefix ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian
+
+services:
+  # ── Databases ──────────────────────────────────────────────────────────────
+  postgres-auth:
+    <<: *service-defaults
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: auth_db
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres-auth-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', '${POSTGRES_USER}', '-d', 'auth_db']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # No host port — only reachable within the backend network
+
+  postgres-analytics:
+    <<: *service-defaults
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: analytics_db
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres-analytics-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', '${POSTGRES_USER}', '-d', 'analytics_db']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  postgres-report:
+    <<: *service-defaults
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: report_db
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres-report-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', '${POSTGRES_USER}', '-d', 'report_db']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  postgres-subscription:
+    <<: *service-defaults
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: subscription_db
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres-subscription-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', '${POSTGRES_USER}', '-d', 'subscription_db']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    <<: *service-defaults
+    image: redis:7-alpine
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+      --save 60 1000
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', '-a', '${REDIS_PASSWORD}', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Migration runners (run-once, then exit) ────────────────────────────────
+  auth-service-migrate:
+    <<: *service-defaults
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian/auth-service:${IMAGE_TAG:-latest}
+    command: ['npx', 'prisma', 'migrate', 'deploy']
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres-auth:5432/auth_db
+    depends_on:
+      postgres-auth:
+        condition: service_healthy
+    restart: 'no'
+
+  analytics-service-migrate:
+    <<: *service-defaults
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian/analytics-service:${IMAGE_TAG:-latest}
+    command: ['npx', 'prisma', 'migrate', 'deploy']
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres-analytics:5432/analytics_db
+    depends_on:
+      postgres-analytics:
+        condition: service_healthy
+    restart: 'no'
+
+  report-service-migrate:
+    <<: *service-defaults
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian/report-service:${IMAGE_TAG:-latest}
+    command: ['npx', 'prisma', 'migrate', 'deploy']
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres-report:5432/report_db
+    depends_on:
+      postgres-report:
+        condition: service_healthy
+    restart: 'no'
+
+  subscription-service-migrate:
+    <<: *service-defaults
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian/subscription-service:${IMAGE_TAG:-latest}
+    command: ['npx', 'prisma', 'migrate', 'deploy']
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres-subscription:5432/subscription_db
+    depends_on:
+      postgres-subscription:
+        condition: service_healthy
+    restart: 'no'
+
+  # ── Application services ───────────────────────────────────────────────────
+  auth-service:
+    <<: *service-defaults
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian/auth-service:${IMAGE_TAG:-latest}
+    environment:
+      NODE_ENV: production
+      PORT: '3001'
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres-auth:5432/auth_db
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      JWT_PRIVATE_KEY_PATH: /run/secrets/jwt_private_key
+      JWT_PUBLIC_KEY_PATH: /run/secrets/jwt_public_key
+      BCRYPT_ROUNDS: '12'
+      JWT_ACCESS_EXPIRY: '900'
+      JWT_REFRESH_EXPIRY_DAYS: '30'
+      SERVICE_JWT_SECRET: ${SERVICE_JWT_SECRET}
+    secrets:
+      - jwt_private_key
+      - jwt_public_key
+    depends_on:
+      postgres-auth:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3001/health']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  analytics-service:
+    <<: *service-defaults
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian/analytics-service:${IMAGE_TAG:-latest}
+    environment:
+      NODE_ENV: production
+      PORT: '3002'
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres-analytics:5432/analytics_db
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      JWT_PUBLIC_KEY_PATH: /run/secrets/jwt_public_key
+      SERVICE_JWT_SECRET: ${SERVICE_JWT_SECRET}
+    secrets:
+      - jwt_public_key
+    depends_on:
+      postgres-analytics:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3002/health']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  report-service:
+    <<: *service-defaults
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian/report-service:${IMAGE_TAG:-latest}
+    environment:
+      NODE_ENV: production
+      PORT: '3003'
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres-report:5432/report_db
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      JWT_PUBLIC_KEY_PATH: /run/secrets/jwt_public_key
+      SERVICE_JWT_SECRET: ${SERVICE_JWT_SECRET}
+      ANALYTICS_DB_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres-analytics:5432/analytics_db
+    secrets:
+      - jwt_public_key
+    depends_on:
+      postgres-report:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3003/health']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  subscription-service:
+    <<: *service-defaults
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian/subscription-service:${IMAGE_TAG:-latest}
+    environment:
+      NODE_ENV: production
+      PORT: '3004'
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres-subscription:5432/subscription_db
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      JWT_PUBLIC_KEY_PATH: /run/secrets/jwt_public_key
+      SERVICE_JWT_SECRET: ${SERVICE_JWT_SECRET}
+      APPLE_BUNDLE_ID: ${APPLE_BUNDLE_ID}
+      GOOGLE_PACKAGE_NAME: ${GOOGLE_PACKAGE_NAME}
+    secrets:
+      - jwt_public_key
+      - apple_iap_key
+      - google_service_account
+    depends_on:
+      postgres-subscription:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3004/health']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  notification-service:
+    <<: *service-defaults
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian/notification-service:${IMAGE_TAG:-latest}
+    environment:
+      NODE_ENV: production
+      PORT: '3005'
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      SERVICE_JWT_SECRET: ${SERVICE_JWT_SECRET}
+      EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN}
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3005/health']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # No public port — only receives jobs from Redis queue
+
+  api-gateway:
+    <<: *service-defaults
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-gentleguardian}/gentle-guardian/api-gateway:${IMAGE_TAG:-latest}
+    ports:
+      - '${GATEWAY_PORT:-3000}:3000'
+    environment:
+      NODE_ENV: production
+      PORT: '3000'
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      JWT_PUBLIC_KEY_PATH: /run/secrets/jwt_public_key
+      AUTH_SERVICE_URL: http://auth-service:3001
+      ANALYTICS_SERVICE_URL: http://analytics-service:3002
+      REPORT_SERVICE_URL: http://report-service:3003
+      SUBSCRIPTION_SERVICE_URL: http://subscription-service:3004
+    secrets:
+      - jwt_public_key
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      analytics-service:
+        condition: service_healthy
+      report-service:
+        condition: service_healthy
+      subscription-service:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3000/health']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  postgres-auth-data:
+  postgres-analytics-data:
+  postgres-report-data:
+  postgres-subscription-data:
+  redis-data:
+
+networks:
+  backend:
+    driver: bridge
+
+secrets:
+  jwt_private_key:
+    file: /opt/gentle-guardian/secrets/jwt_private.pem
+  jwt_public_key:
+    file: /opt/gentle-guardian/secrets/jwt_public.pem
+  apple_iap_key:
+    file: /opt/gentle-guardian/secrets/apple_iap.p8
+  google_service_account:
+    file: /opt/gentle-guardian/secrets/google_service_account.json

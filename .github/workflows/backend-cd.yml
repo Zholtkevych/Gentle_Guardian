@@ -1,0 +1,161 @@
+name: Backend CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/backend-cd.yml'
+
+concurrency:
+  group: backend-cd
+  cancel-in-progress: false   # never interrupt a running deploy
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/gentle-guardian
+
+jobs:
+  # ── 1. Build & push Docker images ─────────────────────────────────────────
+  build-push:
+    name: Build & push – ${{ matrix.service }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - auth-service
+          - api-gateway
+          - analytics-service
+          - report-service
+          - subscription-service
+          - notification-service
+
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      # Each job writes its digest; the deploy job reads them for a
+      # fully pinned rollout (no :latest race condition).
+      image-digest: ${{ steps.push.outputs.digest }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_PREFIX }}/${{ matrix.service }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/services/${{ matrix.service }}/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,scope=${{ matrix.service }},mode=max
+          build-args: |
+            BUILD_SHA=${{ github.sha }}
+
+  # ── 2. Deploy to production server via SSH ─────────────────────────────────
+  deploy:
+    name: Deploy to production
+    runs-on: ubuntu-latest
+    needs: build-push
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT || 22 }}
+          script: |
+            set -euo pipefail
+
+            # Pull latest compose file from repo (already checked out on server)
+            cd /opt/gentle-guardian
+            git pull --ff-only origin main
+
+            # Log in to GHCR on the server
+            echo "${{ secrets.GITHUB_TOKEN }}" | \
+              docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+            # Pull all new images
+            IMAGE_TAG=sha-$(echo "${{ github.sha }}" | cut -c1-7)
+            export IMAGE_TAG
+
+            # Run migrations before swapping containers
+            docker compose \
+              -f infra/docker/docker-compose.prod.yml \
+              run --rm auth-service-migrate
+
+            docker compose \
+              -f infra/docker/docker-compose.prod.yml \
+              run --rm analytics-service-migrate
+
+            docker compose \
+              -f infra/docker/docker-compose.prod.yml \
+              run --rm report-service-migrate
+
+            docker compose \
+              -f infra/docker/docker-compose.prod.yml \
+              run --rm subscription-service-migrate
+
+            # Rolling restart — one service at a time to keep uptime
+            SERVICES=(
+              api-gateway
+              auth-service
+              analytics-service
+              report-service
+              subscription-service
+              notification-service
+            )
+            for svc in "${SERVICES[@]}"; do
+              echo "▶ Updating $svc..."
+              docker compose \
+                -f infra/docker/docker-compose.prod.yml \
+                pull "$svc"
+              docker compose \
+                -f infra/docker/docker-compose.prod.yml \
+                up -d --no-deps --wait "$svc"
+              echo "✓ $svc healthy"
+            done
+
+            # Clean up dangling images older than 24h
+            docker image prune -f --filter "until=24h"
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          echo "Deployed commit ${{ github.sha }} to production ✓"
+
+      - name: Notify deployment failure
+        if: failure()
+        run: |
+          echo "::error::Deployment of ${{ github.sha }} FAILED"
+          exit 1

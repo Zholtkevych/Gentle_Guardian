@@ -1,0 +1,53 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Subscription {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id        String   @db.Uuid
+  store          String   @db.VarChar(15)
+  product_id     String   @db.VarChar(100)
+  original_tx_id String   @unique @db.VarChar(200)
+  status         String   @db.VarChar(20)
+  expires_at     DateTime @db.Timestamptz
+  created_at     DateTime @default(now()) @db.Timestamptz
+  updated_at     DateTime @updatedAt @db.Timestamptz
+
+  @@index([user_id])
+  @@map("subscriptions")
+}
+
+model IapEvent {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id        String   @db.Uuid
+  event_name     String   @db.VarChar(60)
+  store          String   @db.VarChar(10)
+  product_id     String   @db.VarChar(100)
+  transaction_id String   @db.VarChar(200)
+  original_tx_id String?  @db.VarChar(200)
+  tier_before    String?  @db.VarChar(10)
+  tier_after     String?  @db.VarChar(10)
+  raw_payload    Json
+  occurred_at    DateTime @db.Timestamptz
+  recorded_at    DateTime @default(now()) @db.Timestamptz
+
+  @@index([user_id, occurred_at(sort: Desc)])
+  @@index([transaction_id])
+  @@map("iap_events")
+}
+
+model PushToken {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id    String   @db.Uuid
+  token      String   @db.VarChar(500)
+  platform   String   @db.VarChar(10)
+  updated_at DateTime @updatedAt @db.Timestamptz
+
+  @@unique([user_id, platform])
+  @@map("push_tokens")
+}

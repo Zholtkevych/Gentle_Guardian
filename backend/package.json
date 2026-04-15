@@ -1,0 +1,28 @@
+{
+  "name": "gentle-guardian-backend",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "services/*"
+  ],
+  "scripts": {
+    "build": "turbo run build",
+    "test": "turbo run test",
+    "lint": "turbo run lint",
+    "dev": "turbo run dev",
+    "type-check": "turbo run type-check",
+    "migrate": "bash scripts/migrate.sh deploy",
+    "migrate:dev": "bash scripts/migrate.sh dev",
+    "migrate:status": "bash scripts/migrate.sh status",
+    "migrate:reset": "bash scripts/migrate.sh reset",
+    "db:generate": "bash scripts/migrate.sh generate"
+  },
+  "devDependencies": {
+    "turbo": "^2.3.3",
+    "typescript": "^5.6.3",
+    "prettier": "^3.3.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
